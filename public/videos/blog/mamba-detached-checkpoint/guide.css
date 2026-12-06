@@ -1,0 +1,34 @@
+.mamba-figure {
+  --mamba-rule: color-mix(in srgb, currentColor 22%, transparent);
+  --mamba-attn: color-mix(in srgb, #298ac6 18%, transparent);
+  --mamba-state: color-mix(in srgb, #21a381 22%, transparent);
+  margin: 1.6rem 0;
+  padding: clamp(.6rem, 2vw, 1.2rem);
+  border: 1px solid var(--mamba-rule);
+  border-radius: .85rem;
+}
+.mamba-figure video { width: 100%; height: auto; display: block; border-radius: .52rem; background: #121c2b; }
+.mamba-figure figcaption { margin-top: .7rem; }
+.mamba-grid { display: grid; grid-template-columns: minmax(5.5rem,1.25fr) repeat(3,minmax(0,1fr)); gap: .36rem; margin: .85rem 0; }
+.mamba-grid > span { padding: .35rem .2rem; text-align:center; overflow-wrap:anywhere; }
+.mamba-grid .kv { background: var(--mamba-attn); }
+.mamba-grid .state { background: var(--mamba-state); }
+.mamba-grid .empty { background: color-mix(in srgb, currentColor 9%, transparent); }
+.mamba-grid .missing { outline: 1px dashed currentColor; outline-offset: -1px; }
+.mamba-controls { display: flex; flex-wrap: wrap; gap: .5rem; }
+.mamba-controls button { cursor: pointer; font: inherit; color: inherit; background: transparent; border: 1px solid var(--mamba-rule); border-radius: .45rem; padding: .4rem .65rem; }
+.mamba-controls button[aria-pressed=true] { background: var(--mamba-state); }
+.mamba-controls button:disabled { opacity: .55; cursor: default; }
+.mamba-figure [data-caption],.mamba-figure [data-result] { margin: .7rem 0 0; }
+.mamba-figure img { max-width: 100%; height: auto; }
+@media(max-width:520px) {
+  .mamba-grid { font-size:.79rem; grid-template-columns:minmax(4.1rem,1fr) repeat(3,minmax(0,1fr)); gap:.22rem; }
+}
+
+.mamba-controls[hidden] { display:none; }
+.mamba-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: .85rem; margin: 1rem 0; }
+.mamba-metrics > div { padding: .55rem .15rem; border-top: 2px solid #21a381; }
+.mamba-metrics strong { font-size: 1.2em; font-variant-numeric: tabular-nums; }
+@media(max-width:520px) {
+  .mamba-grid .state { white-space: nowrap; font-size: .69rem; padding-inline: 0; }
+}

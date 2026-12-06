@@ -1,0 +1,17 @@
+龙哥，先看这个奇怪的结果。同一条 Kimi-Linear 请求，vLLM 自己命中了8,640个 token。清掉 GPU 上的 prefix cache，再从 LMCache 恢复，两个 TP rank 却都只拿回7,680个。正好少了一个960 token 的 chunk。服务启动正常，回复的 token ID 也一致。测试失败，是因为它还要求，两条缓存路径必须复用同样长的前缀。
+
+为什么之前能通过，最近才失败？查两次测试的 vLLM 版本。旧的 nightly 里，在这条请求的最后一个 prefill step，8,640处的 Mamba checkpoint，能通过请求的 block table 找到。vLLM 的#70994号改动，把这个 checkpoint 放到了一个独立 block。它依然存在，vLLM 自己也能用。变的是位置，以及外部 connector 应该从哪里拿到它。
+
+先把三个容易混淆的单位分开。token 是序列上的位置。vLLM 的 block 是某一组层在 GPU 上的一页缓存。LMCache 的 chunk 是一段用于存取和索引的 token 范围。这次测试的 chunk 和各组 block 都覆盖960个 token，所以在这里刚好一一对应。8,809个 token，可以切出九个完整 chunk，末尾还有169个。第九段从7,680开始，到8,640结束。
+
+再看 group。chunk 是沿着 token 轴切。group 是把模型的层和张量按缓存规则组织起来。Kimi-Linear 里有 MLA attention，也有 KDA linear attention。前者依赖一段历史的 KV，后者恢复时需要边界上的 recurrent state。vLLM 按分配规则给各组维护 block ID；LMCache 按张量布局组织 kernel group，再按缓存语义组织 object group。这个测试把 attention 和 recurrent state 分开存，还得保住两个 TP rank 各自的 recurrent state。
+
+把 recurrent state 想成读到某页时的书签。它记录的是截止到这个位置的状态。8,809处的书签，不能冒充8,640处的书签。最后一次 prefill 可以从7,680，一口气做到8,809。旧实现把中间的 checkpoint 放进 block table 对应的一列，LMCache 按表读，就拿到了正确的书签。这个表在旧实现里允许某些中间状态借用表内槽位。
+
+#70994收紧了这个规则。表里的槽位有固定的 token 范围；中间 checkpoint 改用独立 block，由 scheduler 显式计划，并在这一步交给 worker 写入。以这次请求为例，表里第九个槽位可以是 null，第十个槽位保存运行到8,809的状态。独立 block 保存8,640的状态。vLLM 用自己的索引找得到它，也通过 boundary state offloads 告诉 connector，哪一组、哪个 block、对应哪个 token 边界。
+
+出问题的地方在 store。旧的 LMCache full chunk store 只切 block table 的列表。第九个 chunk 的 attention 数据仍然能写入，但 Mamba 这组拿到 null，服务端跳过这个 recurrent object。因此下一次 lookup 只能找到八个能够完整恢复的 chunk。#7215号 PR 让默认路径读取 vLLM 交来的 checkpoint。只有 group 对得上、位置恰好是本次写入的完整 chunk 边界、表里又是空槽时，才把独立 block ID 填进 store metadata。
+
+还有一个细节。只换号码不够，worker 拷贝时，这个 block 还得活着。eager store 复用已有的 pin 和 release 流程，等 worker 报告发送结束再释放。lazy offload 则继续由原来的队列校验 hash，在提交批次时 pin。这个 PR 不需要调整 chunk 大小，也不需要开启#7188号 PR 的 prompt end 稀疏存储选项。对应的 GPU 端到端验证仍需用失败时的 nightly 跑一遍。
+
+最后说 nightly。Buildkite 里，用来挑选和 pin vLLM nightly 的 canary 跑的是 vLLM bench，默认模型是 Qwen 三，十四 B。打开这个模式时，包含 Kimi-Linear 的完整 multiprocess 测试组会跳过。GitHub Actions 的 CPU nightly 则用 OPT 和 DeepSeek V 二 Lite。它们覆盖了别的路径，但没有把 Kimi-Linear、分 rank 的 recurrent state、跨过边界的 prefill，以及清掉 local prefix cache 后的精确恢复放在同一次测试里。后来真正跑到 Kimi-Linear 这条指标严格的 lane，少掉一个 chunk 就被发现了。

@@ -1,0 +1,271 @@
+WEBVTT
+
+00:00:00.100 --> 00:00:01.616
+Start with the failure.
+
+00:00:01.616 --> 00:00:05.195
+For the same Kimi-Linear request, vLLM
+reuses 8,640 tokens from its local prefix
+
+00:00:05.195 --> 00:00:08.775
+cache.
+
+00:00:08.775 --> 00:00:15.858
+Clear that cache and replay from LMCache,
+and both TP ranks restore only 7,680.
+
+00:00:15.858 --> 00:00:18.851
+That is one 960 token chunk short.
+
+00:00:18.851 --> 00:00:23.497
+The servers start, and the two replays
+generate identical token IDs.
+
+00:00:23.497 --> 00:00:26.130
+The test fails because it also expects
+both paths to reuse exactly the same
+
+00:00:26.130 --> 00:00:28.762
+prefix.
+
+00:00:28.762 --> 00:00:30.366
+Now look at what changed.
+
+00:00:30.366 --> 00:00:34.135
+On the older nightly, LMCache could find
+the Mamba checkpoint at position 8,640 in
+
+00:00:34.135 --> 00:00:37.904
+the request's block table.
+
+00:00:37.904 --> 00:00:43.308
+vLLM PR #70994 moved that checkpoint into
+a separate block.
+
+00:00:43.308 --> 00:00:46.628
+The state still exists, and vLLM can still
+use it.
+
+00:00:46.628 --> 00:00:51.136
+The change is where it lives, and how an
+external connector is supposed to find it.
+
+00:00:51.136 --> 00:00:52.803
+Think about three units.
+
+00:00:52.803 --> 00:00:55.176
+A token has a position in the sequence.
+
+00:00:55.176 --> 00:00:59.242
+A vLLM block is a GPU cache page for one
+group of layers.
+
+00:00:59.242 --> 00:01:03.686
+An LMCache chunk is a span of tokens that
+LMCache stores and looks up.
+
+00:01:03.686 --> 00:01:08.068
+Here, both a cache page and a chunk cover
+960 tokens.
+
+00:01:08.068 --> 00:01:14.431
+A prompt of 8,809 tokens has nine full
+chunks and a tail of 169.
+
+00:01:14.431 --> 00:01:20.366
+Chunk nine starts at 7,680 and ends at
+8,640.
+
+00:01:20.366 --> 00:01:22.285
+Groups run in the other direction.
+
+00:01:22.285 --> 00:01:24.608
+A chunk slices the token axis.
+
+00:01:24.608 --> 00:01:28.762
+A group organizes the model's layers and
+tensors by their cache rules.
+
+00:01:28.762 --> 00:01:33.232
+Kimi-Linear has MLA attention and KDA
+linear attention.
+
+00:01:33.232 --> 00:01:35.328
+Attention keeps KV history.
+
+00:01:35.328 --> 00:01:39.280
+Linear attention needs the recurrent state
+at the point where it resumes.
+
+00:01:39.280 --> 00:01:42.752
+vLLM gives each engine group its own block
+address space.
+
+00:01:42.752 --> 00:01:45.662
+LMCache groups tensor layouts for
+transfers and then groups stored objects
+
+00:01:45.662 --> 00:01:48.573
+by cache semantics.
+
+00:01:48.573 --> 00:01:51.931
+Each TP rank still needs its own KDA
+state.
+
+00:01:51.931 --> 00:01:55.542
+Picture recurrent state as a bookmark that
+records what you have read.
+
+00:01:55.542 --> 00:02:02.070
+The bookmark at position 8,809 cannot
+stand in for the one at 8,640.
+
+00:02:02.070 --> 00:02:07.765
+The last prefill step can run from 7,680
+straight through to the end of the prompt.
+
+00:02:07.765 --> 00:02:10.334
+The older vLLM implementation placed the
+intermediate checkpoint inside the block
+
+00:02:10.334 --> 00:02:12.904
+table.
+
+00:02:12.904 --> 00:02:16.010
+LMCache sliced that table and got the
+right state.
+
+00:02:16.010 --> 00:02:18.825
+Pull request seven zero nine nine four
+makes each slot represent only its own
+
+00:02:18.825 --> 00:02:21.641
+token range.
+
+00:02:21.641 --> 00:02:24.210
+The scheduler plans a detached block and
+tells the worker to write the intermediate
+
+00:02:24.210 --> 00:02:26.780
+checkpoint there.
+
+00:02:26.780 --> 00:02:29.469
+For this prompt, slot nine can be null.
+
+00:02:29.469 --> 00:02:32.272
+Slot ten holds the running state at the
+prompt end.
+
+00:02:32.272 --> 00:02:36.401
+The detached block holds the state at
+8,640.
+
+00:02:36.401 --> 00:02:39.040
+Local prefix caching can still find it.
+
+00:02:39.040 --> 00:02:41.963
+The scheduler also offers the connector a
+group, a block ID, and the exact token
+
+00:02:41.963 --> 00:02:44.886
+boundary.
+
+00:02:44.886 --> 00:02:46.893
+The failure starts during store.
+
+00:02:46.893 --> 00:02:50.404
+The old LMCache full chunk path reads the
+block table.
+
+00:02:50.404 --> 00:02:53.920
+It can still store the attention data, but
+the Mamba group supplies a null block, and
+
+00:02:53.920 --> 00:02:57.436
+the server skips that recurrent object.
+
+00:02:57.436 --> 00:03:01.616
+On the next lookup, LMCache can only
+restore eight full chunks.
+
+00:03:01.616 --> 00:03:05.946
+Pull request seven two one five uses the
+checkpoint offered by vLLM.
+
+00:03:05.946 --> 00:03:09.217
+When the offer matches the group and the
+boundary of a full chunk in this store, it
+
+00:03:09.217 --> 00:03:12.487
+fills the empty slot in the store
+metadata.
+
+00:03:12.487 --> 00:03:14.090
+There is one more detail.
+
+00:03:14.090 --> 00:03:17.739
+The block has to stay alive until the
+worker finishes reading it.
+
+00:03:17.739 --> 00:03:21.224
+Eager stores reuse the existing pin and
+release path.
+
+00:03:21.224 --> 00:03:23.775
+Lazy offload uses its existing queue to
+check hashes and pin blocks when a batch
+
+00:03:23.775 --> 00:03:26.325
+drains.
+
+00:03:26.325 --> 00:03:29.816
+The fix does not change the chunk size or
+require the prompt end only policy from PR
+
+00:03:29.816 --> 00:03:33.308
+#7188.
+
+00:03:33.308 --> 00:03:35.915
+The original GPU end to end test still
+needs to validate the fix on the affected
+
+00:03:35.915 --> 00:03:38.522
+nightly.
+
+00:03:38.884 --> 00:03:41.852
+Finally, why did nightly verification miss
+it?
+
+00:03:41.852 --> 00:03:46.549
+The Buildkite job that selects and pins
+vLLM nightlies runs vLLM bench.
+
+00:03:46.549 --> 00:03:49.617
+Its default model is Qwen three, fourteen
+B.
+
+00:03:49.617 --> 00:03:54.137
+That mode skips the full multiprocess
+group that contains the Kimi-Linear test.
+
+00:03:54.137 --> 00:03:59.036
+GitHub Actions CPU nightly uses OPT and
+DeepSeek V two Lite.
+
+00:03:59.036 --> 00:04:01.422
+Those tests exercise other paths.
+
+00:04:01.422 --> 00:04:04.714
+The full Kimi-Linear GPU lane combines per
+rank recurrent state, a prefill step
+
+00:04:04.714 --> 00:04:08.005
+crossing the boundary, and an exact
+restore check after clearing the local
+
+00:04:08.005 --> 00:04:11.296
+cache.
+
+00:04:11.296 --> 00:04:13.758
+That is where the missing chunk became
+visible.
