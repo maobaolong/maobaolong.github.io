@@ -27,6 +27,7 @@ draft: false
   </video>
   <figcaption><strong>Animated explainer · 4:14 · English AI narration</strong> · <a href="/videos/blog/mamba-detached-checkpoint/transcript-en.txt">Read the transcript</a> · <a href="/videos/blog/mamba-detached-checkpoint/explainer-en.mp4" download>Download MP4</a></figcaption>
 </figure>
+<p><small>The video shows the original empty-slot case. The current PR also replaces slots that still point to stale state. See <a href="#fix">section 4</a>.</small></p>
 </section>
 <section id="units">
 <h2>2. Chunks cut across tokens. Groups organize layers.</h2>
@@ -72,12 +73,16 @@ draft: false
 <p><strong>The state went missing during store.</strong> The old full-chunk store copied block IDs only from the table. The ninth chunk's attention KV could still be stored, while the Mamba object group had a null input and was skipped. A <code>Stored 960 of 960</code> log can mean one group stored successfully. It does not certify that the recurrent state exists. The next lookup can restore only the first eight chunks. <a href="https://github.com/LMCache/LMCache/blob/0947a910df3ce4716f60d54efe4d4dff667e8788/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py#L930-L956">Null-block detection</a></p>
 </section>
 <section id="fix">
-<h2>4. How #7215 repairs the store</h2>
-<ol><li>New and continuing requests first build their usual full-chunk store range and the block IDs for each group.</li>
-<li>If vLLM offers a checkpoint in the same step, fill the null slot in <strong>store metadata</strong> only when it belongs to the request's align-mode Mamba group and matches the end of a full chunk in that store. The request's original block table is left alone.</li>
-<li>In eager mode, pin the block and release it at <code>finished_sending</code>. Lazy offload keeps its own hash checks and pins when it submits a batch. That prevents the detached GPU page from being recycled while an asynchronous copy is still reading it.</li></ol>
-<p>The change applies in the default full-chunk path. The prompt-end-only policy in #7188 is separate: it saves space by keeping fewer intermediate states. Lowering the test's prefill budget to 960 avoids the failure by avoiding the cross-boundary shape. #7215 preserves that shape and repairs the underlying store instead.</p>
-<p>The Draft PR reported 206 local CPU tests passing. GPU end-to-end testing on the affected nightly remains the explicit validation target in this walkthrough. <a href="https://github.com/LMCache/LMCache/pull/7215">#7215 and current checks</a> · <a href="https://github.com/LMCache/LMCache/pull/7188">#7188's separate retention policy</a></p>
+<h2>4. How #7215 picks the right checkpoint</h2>
+<ol>
+<li>New and continuing requests share the same full-chunk store path. It first builds the token range and block IDs for each group.</li>
+<li>The same-step <code>boundary_state_offloads</code> entry must match the request's align-mode Mamba group and a full-chunk end within the store. The <code>!= block_id</code> guard replaces empty slots and stale block IDs in the store metadata. The request table stays intact.</li>
+<li>Eager stores pin the replacement block until the worker reports <code>finished_sending</code>. Matching IDs use the existing block without another pin. Lazy offload records the block hash when it queues the store, then pins the block and rechecks the hash at submission.</li>
+</ol>
+<div class="box"><strong>Why an occupied slot can still need replacing</strong><p>With 512-token blocks, a prefill can resume at token 768 and cross 1,024. The table slot can still point to the input <code>state@768</code>, while vLLM offers <code>state@1024</code> in a detached block. The store for <code>[512, 1024)</code> needs the latter. An <code>== 0</code> guard keeps the stale ID and stores the wrong state at the 1,024 boundary. <a href="https://github.com/LMCache/LMCache/pull/7215#issuecomment-7473708723">Reproduction and review feedback</a></p></div>
+<p>The existing regression test now covers empty and stale slots, eager pin and release, matching IDs without an extra pin, and the lazy handoff. All 206 related CPU tests passed on <a href="https://github.com/LMCache/LMCache/pull/7215/commits/a85a1b4f85882ecce4f358021d122256bac4e5cf"><code>a85a1b4</code></a>. As of Dec 7, 2026, #7215 is open for review. Kimi-Linear TP=2 GPU end-to-end validation remains pending, so the 8,640 in the diagrams is the expected result.</p>
+<p><a href="https://github.com/LMCache/LMCache/pull/7215">#7215 and current checks</a> · <a href="https://github.com/maobaolong/LMCache/blob/fa8c41ec89824eef287cc96363fef93ec3964ca5/lmcache/integration/vllm/lmcache_mp_connector.py#L2341-L2393">Full-chunk store code</a> · <a href="https://github.com/maobaolong/LMCache/blob/fa8c41ec89824eef287cc96363fef93ec3964ca5/tests/v1/test_mp_connector_unfull_chunk.py#L472-L532">Regression test</a></p>
+<p>#7215 keeps the original Kimi-Linear prefill budget so the workload still crosses the boundary. When there's no handoff, the store uses the request table. Unfull chunks keep their existing path. The prompt-end-only policy in <a href="https://github.com/LMCache/LMCache/pull/7188">#7188</a> deliberately retains fewer intermediate states.</p>
 </section>
 <section id="nightly">
 <h2>5. Why nightly verification missed it</h2>
@@ -86,6 +91,7 @@ draft: false
 <dt>GitHub Actions CPU nightly</dt><dd>Its relevant matrix uses OPT and DeepSeek-V2-Lite. It covers CPU paths and MLA, but does not run this Kimi-Linear GPU TP=2 recurrent-state case. <a href="https://github.com/LMCache/LMCache/blob/0947a910df3ce4716f60d54efe4d4dff667e8788/.github/workflows/cpu_device.yml#L123-L163">CPU matrix</a></dd>
 <dt>Full Kimi-Linear GPU lane</dt><dd>It clears local APC, keeps LMCache, and asserts exactly 8,640 tokens restored on each rank. That combination caught the problem after the canary accepted the pin. <a href="https://github.com/LMCache/LMCache/blob/0947a910df3ce4716f60d54efe4d4dff667e8788/.buildkite/k3_tests/multiprocess/scripts/workloads/vllm/kimi_linear_tp_verify.py#L149-L200">Restore verifier</a></dd>
 </dl>
+<p>The Dec 6 CUDA Weekly Full build also ran <code>vllm / kimi_linear_tp / grpc</code>, and that step failed. Weekly Full lists <code>kimi_linear_tp</code> as a required workload. <a href="https://buildkite.com/lmcache/k3-multiprocess-test/builds/7383#01a24abf-34c4-40b7-97fc-4d19591f598f">Buildkite #7383 failed step</a> · <a href="https://github.com/LMCache/LMCache/blob/bd1546aa038e503eb22107ca91f3cce43fcdfc41/.buildkite/k3_tests/weekly/manifest.json#L29-L45">Weekly Full manifest</a></p>
 <h3>Five-minute self-check</h3>
 <details><summary>Which range belongs to chunk nine, and why can't we use the tail state?</summary><p>[7680, 8640). State at 8809 has already seen the next 169 tokens.</p></details>
 <details><summary>The checkpoint exists. Why does LMCache's next lookup still fall short?</summary><p>The preceding store saw a null slot and never wrote the ninth Mamba object.</p></details>
