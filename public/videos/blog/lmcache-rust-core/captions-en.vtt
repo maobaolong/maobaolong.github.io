@@ -1,283 +1,364 @@
 WEBVTT
 
-00:00:00.050 --> 00:00:05.895
-Send the same batch of cache keys straight into Rust, and the lookup gets faster.
+00:00:00.050 --> 00:00:02.487
+Why does one cache hit take two trips?
 
-00:00:05.895 --> 00:00:11.079
-Connect that core to the LMCache server, and the first version gets slower.
+00:00:02.487 --> 00:00:05.928
+First, the engine asks which blocks it can reuse.
 
-00:00:11.079 --> 00:00:13.237
-That reversal is the story.
+00:00:05.928 --> 00:00:08.041
+Then, it asks for the data.
 
-00:00:13.237 --> 00:00:16.934
-A request pays for everything along its path.
+00:00:08.041 --> 00:00:10.876
+Both trips go through LMCache Server.
 
-00:00:16.934 --> 00:00:24.053
-Let’s follow one repeating request, and see how the build, the keys, and the memory pool fit together.
+00:00:10.876 --> 00:00:16.469
+Let’s walk through one request, and see exactly where Rust takes over, and where the latency goes.
 
-00:00:24.053 --> 00:00:28.224
-Imagine two people asking questions about the same report.
+00:00:16.469 --> 00:00:19.265
+Two questions start with the same report.
 
-00:00:28.224 --> 00:00:30.776
-The report is the shared prefix.
+00:00:19.265 --> 00:00:24.137
+When the model reads that shared prefix, it computes attention keys and values.
 
-00:00:30.776 --> 00:00:32.276
-The questions differ.
+00:00:24.137 --> 00:00:26.572
+Later tokens need those arrays.
 
-00:00:32.276 --> 00:00:38.605
-The first time a model reads those tokens, its attention layers compute keys and values.
+00:00:26.572 --> 00:00:28.492
+That is the KV cache.
 
-00:00:38.605 --> 00:00:42.974
-The engine keeps those arrays in a KV cache for later tokens.
+00:00:28.492 --> 00:00:33.969
+In this example, the first request left three KV chunks in LMCache host memory.
 
-00:00:42.974 --> 00:00:46.763
-LMCache can keep blocks for the matching prefix.
+00:00:33.969 --> 00:00:39.085
+The second request arrives after those chunks have left the engine’s GPU cache.
 
-00:00:46.763 --> 00:00:51.171
-On a hit, the engine can reuse work it has already done on that part of the prompt.
+00:00:39.085 --> 00:00:41.521
+That is the request we will follow.
 
-00:00:51.171 --> 00:00:53.368
-The model computes on the GPU.
+00:00:41.521 --> 00:00:44.188
+The bytes are already in host memory.
 
-00:00:53.368 --> 00:01:01.132
-The cache service also has a host-side job: find blocks, count readers, and decide what space can be reclaimed.
+00:00:44.188 --> 00:00:50.567
+The work we want to speed up is finding them, tracking readers, and deciding when the space is reusable.
 
-00:01:01.132 --> 00:01:03.750
-Rust suits that repeated bookkeeping.
+00:00:50.567 --> 00:00:52.938
+Rust takes over that bookkeeping.
 
-00:01:03.750 --> 00:01:09.053
-Both Rust and C++ made fast indexes in the prototype.
+00:00:52.938 --> 00:00:58.995
+Python still runs the server and controllers and hosts custom policies and storage adapters.
 
-00:01:09.053 --> 00:01:16.066
-Rust was chosen for its compile-time ownership and concurrency checks, along with its Python integration.
+00:00:58.995 --> 00:01:03.325
+The GPU copy and kernels stay with C++ and CUDA.
 
-00:01:16.066 --> 00:01:21.487
-Existing device kernels and vendor software stay in C++.
+00:01:03.325 --> 00:01:06.624
+Both native prototypes made fast indexes.
 
-00:01:21.487 --> 00:01:27.697
-Python still orchestrates the service and hosts custom policies and storage adapters.
+00:01:06.624 --> 00:01:11.701
+Ownership, concurrency checks, and PyO3 integration helped guide the choice.
 
-00:01:27.697 --> 00:01:30.197
-Step one sets up installation.
+00:01:11.701 --> 00:01:14.767
+Step one makes the Rust code installable.
 
-00:01:30.197 --> 00:01:34.263
-Cargo compiles the Rust core into a shared library.
+00:01:14.767 --> 00:01:17.126
+Cargo builds a shared library.
 
-00:01:34.263 --> 00:01:40.303
-PyO3 registers Rust classes in an extension module that Python can import.
+00:01:17.126 --> 00:01:22.448
+PyO3 exposes the classes and the build packages the extension in a wheel.
 
-00:01:40.303 --> 00:01:45.132
-The build puts that binary into a wheel, an installable package.
+00:01:22.448 --> 00:01:25.528
+Python imports it into the same process.
 
-00:01:45.132 --> 00:01:49.053
-A prebuilt wheel saves the user from compiling Rust locally.
+00:01:25.528 --> 00:01:28.054
+Source builds can opt in as well.
 
-00:01:49.053 --> 00:01:52.474
-Source builds can explicitly enable the extension.
+00:01:28.054 --> 00:01:34.162
+Apple Silicon has a CPU wheel, and the Linux CUDA build matrix covers two architectures.
 
-00:01:52.474 --> 00:01:59.553
-The draft targets Linux CUDA on x eighty six and Arm, plus Apple Silicon CPU.
+00:01:34.602 --> 00:01:37.979
+Step two defines how we identify a block.
 
-00:01:59.553 --> 00:02:03.237
-The Apple Silicon wheel has been installed and tested.
+00:01:37.979 --> 00:01:42.864
+The chunk hash goes with a model, shard, object group, and isolation fields.
 
-00:02:03.237 --> 00:02:05.776
-A block key is more than a hash.
+00:01:42.864 --> 00:01:45.905
+A group of keys often shares those fields.
 
-00:02:05.776 --> 00:02:12.382
-The model, rank, object group, and isolation fields can change which block it identifies.
+00:01:45.905 --> 00:01:51.485
+ObjectKeyBatch stores that shared context once, then packs the hashes together.
 
-00:02:12.382 --> 00:02:15.987
-The merged bootstrap exposed ObjectKeyIdentity.
+00:01:51.485 --> 00:01:54.861
+Rust can borrow the batch when it looks up the keys.
 
-00:02:15.987 --> 00:02:20.592
-Step two extends that boundary and adds ObjectKeyBatch.
+00:01:54.861 --> 00:01:58.817
+Python callers keep their existing object key interface.
 
-00:02:20.592 --> 00:02:26.316
-Keys in one group can share context while their hashes live together in a packed batch.
+00:01:58.817 --> 00:02:02.877
+Step three selects the L1 backend at server startup.
 
-00:02:26.316 --> 00:02:29.066
-Rust borrows those keys for lookup.
+00:02:02.877 --> 00:02:04.874
+Python is the default.
 
-00:02:29.066 --> 00:02:34.500
-Python code can still use the existing object keys and adapter metadata.
+00:02:04.874 --> 00:02:10.273
+Selecting Rust makes the factory create a Python adapter that calls the Rust DRAM core.
 
-00:02:34.500 --> 00:02:37.382
-Step three swaps in the working component.
+00:02:10.273 --> 00:02:13.173
+The platform allocates the backing memory.
 
-00:02:37.382 --> 00:02:41.632
-L1 is LMCache’s first storage tier, backed here by host DRAM.
+00:02:13.173 --> 00:02:17.761
+Rust owns the offsets within it, along with the index and locks.
 
-00:02:41.632 --> 00:02:48.684
-Select Rust in the DRAM configuration, and the factory creates the Rust DRAM L1 Manager.
+00:02:17.761 --> 00:02:22.232
+By the time a request arrives, the backend is already selected.
 
-00:02:48.684 --> 00:02:54.276
-That manager is still a Python class attached to the existing StorageManager interface.
+00:02:22.232 --> 00:02:24.642
+Now the second request arrives.
 
-00:02:54.276 --> 00:03:02.224
-Inside it, Rust owns the index, the read and write reservations, and the offsets allocated inside the pool.
+00:02:24.642 --> 00:02:28.676
+The vLLM scheduler asks its connector to send LOOKUP.
 
-00:03:02.224 --> 00:03:06.026
-A repeated prefix arrives at vLLM.
+00:02:28.676 --> 00:02:34.436
+The message carries a request ID, model, token range, and token data.
 
-00:03:06.026 --> 00:03:10.000
-The engine sends its cache lookup to the LMCache server.
+00:02:34.436 --> 00:02:37.954
+In this example, the server hashes the full chunks.
 
-00:03:10.000 --> 00:03:16.250
-Python’s StorageManager submits prefetch, and the controller reaches the L1 adapter.
+00:02:37.954 --> 00:02:42.091
+We call the three hashes A, B, and C on screen.
 
-00:03:16.250 --> 00:03:21.829
-The adapter prepares a native key batch and calls the Rust DRAM core.
+00:02:42.091 --> 00:02:49.397
+The server combines them with the rank, object group, and identity context to build a single row of object keys.
 
-00:03:21.829 --> 00:03:27.947
-Rust finds the hits, takes read locks, and accounts for the locked bytes in one operation.
+00:02:49.397 --> 00:02:54.140
+The lookup handler gives that row to StorageManager as a prefetch task.
 
-00:03:27.947 --> 00:03:30.592
-At first it returns hit positions.
+00:02:54.140 --> 00:02:58.779
+The prefetch controller reaches the L1 backend selected at startup.
 
-00:03:30.592 --> 00:03:35.961
-When the engine asks for the data, the read path exports views backed by leases.
+00:02:58.779 --> 00:03:04.539
+The Rust adapter takes identities from the Python keys and packs them into ObjectKeyBatch.
 
-00:03:35.961 --> 00:03:38.250
-Host memory is one pool.
+00:03:04.539 --> 00:03:08.573
+That is where PyO3 enters Rust in the same process.
 
-00:03:38.250 --> 00:03:43.224
-Rust tracks which offsets are free and which belong to live cache objects.
+00:03:08.573 --> 00:03:10.338
+The batch carries keys.
 
-00:03:43.224 --> 00:03:48.118
-A writer reserves a region first, then publishes it after writing.
+00:03:10.338 --> 00:03:12.980
+The three KV blocks stay in DRAM.
 
-00:03:48.118 --> 00:03:52.539
-When a reader needs the bytes, Torch can make a view over the same region.
+00:03:13.450 --> 00:03:17.562
+Rust receives the batch and accesses the resident index.
 
-00:03:52.539 --> 00:03:59.974
-If the index later removes the key, an outstanding lease still prevents the region from being given to another object.
+00:03:17.562 --> 00:03:23.761
+In one native critical section, it finds A, takes a read lock, and tracks that block as held by prefetch.
 
-00:03:59.974 --> 00:04:03.579
-The final view’s release makes the space available again.
+00:03:23.761 --> 00:03:26.274
+Then it does the same for B and C.
 
-00:04:03.579 --> 00:04:09.263
-A resident entry in the Python implementation brings several Python objects with it.
+00:03:26.274 --> 00:03:29.597
+It returns three true flags in input order.
 
-00:04:09.263 --> 00:04:16.224
-During a full cyclic collection, CPython inspects tracked objects, including live ones.
+00:03:29.597 --> 00:03:32.073
+Look at the right side of the diagram.
 
-00:04:16.224 --> 00:04:18.118
-That interrupts Python work.
+00:03:32.073 --> 00:03:36.441
+The controller can build its hit map without creating three tensor views.
 
-00:04:18.118 --> 00:04:25.908
-The native Rust table uses native storage and explicit ownership, so CPython does not traverse those records.
+00:03:36.441 --> 00:03:42.214
+After the LOOKUP acknowledgement, the connector queries prefetch status by request ID.
 
-00:04:25.908 --> 00:04:28.408
-But the Python adapter is still there.
+00:03:42.214 --> 00:03:48.812
+The server folds the hit map into a reusable prefix length and stores the L1 lock owners in the session.
 
-00:04:28.408 --> 00:04:35.658
-Create enough temporary objects on each read, and a collection can still land in the middle of a request.
+00:03:48.812 --> 00:03:51.415
+All three chunks hit in our example.
 
-00:04:35.658 --> 00:04:40.382
-We measured resident scan cost separately from request latency.
+00:03:51.415 --> 00:03:54.934
+The scheduler learns how many tokens it can reuse.
 
-00:04:40.562 --> 00:04:43.815
-Here’s why the first integration reversed the result.
+00:03:54.934 --> 00:03:59.727
+Then the worker can supply destination GPU blocks and send RETRIEVE.
 
-00:04:43.815 --> 00:04:49.051
-The core microbenchmark hands Rust a prepared batch and gets lightweight handles back.
+00:03:59.727 --> 00:04:01.957
+RETRIEVE is the second trip.
 
-00:04:49.051 --> 00:04:54.696
-The server-facing interface used to rebuild keys on both reserve and release.
+00:04:01.957 --> 00:04:08.825
+It carries the request ID, destination GPU block IDs, and a synchronization event.
 
-00:04:54.696 --> 00:05:03.499
-It also constructed metadata, a buffer exporter, and a Torch view for each hit, even when the caller just wanted hit status.
+00:04:08.825 --> 00:04:15.565
+The server resolves keys for the requested range and uses the session’s owners to find the L1 holding the locks.
 
-00:05:03.499 --> 00:05:07.986
-At batch one hundred twenty-eight, removing wrappers saved the most time.
+00:04:15.565 --> 00:04:18.748
+The call is StorageManager’s unsafe_read.
 
-00:05:07.986 --> 00:05:10.604
-Reusing conversion came next.
+00:04:18.748 --> 00:04:24.482
+The adapter makes a batch and Rust returns status codes and memory handles through read_arrays.
 
-00:05:10.604 --> 00:05:13.933
-Those costs lived at the boundary around the index.
+00:04:24.482 --> 00:04:27.318
+The existing read locks cover this read.
 
-00:05:13.933 --> 00:05:15.788
-The fix came in two rounds.
+00:04:27.318 --> 00:04:29.238
+Now the bytes are needed.
 
-00:05:15.788 --> 00:05:21.696
-First, prefetch takes and accounts for locks in Rust and returns hit positions.
+00:04:29.238 --> 00:04:32.176
+The memory handle holds the region in DRAM.
 
-00:05:21.696 --> 00:05:24.117
-Grouped keys use a packed batch.
+00:04:32.176 --> 00:04:37.549
+When the read accesses it, Python makes a Torch tensor view over the same address.
 
-00:05:24.117 --> 00:05:26.841
-Next, read results became lazy.
+00:04:37.549 --> 00:04:43.516
+The existing C++ and CUDA path copies the KV to the destination GPU blocks.
 
-00:05:26.841 --> 00:05:32.499
-The handle protects memory immediately, but a tensor is built on access.
+00:04:43.516 --> 00:04:46.454
+The server returns a completion event.
 
-00:05:32.499 --> 00:05:40.394
-Consecutive operations can reuse a bounded native batch when the same immutable keys arrive in the same order.
+00:04:46.454 --> 00:04:50.061
+A stream callback releases the read locks by owner.
 
-00:05:40.394 --> 00:05:47.959
-A single-tier all-hit retrieval can also return ordered views without assembling a dictionary for every result.
+00:04:50.061 --> 00:04:53.774
+Any outstanding view still holds a lease on its region.
 
-00:05:47.959 --> 00:05:53.999
-Finally, run the backends in separate processes, with automatic garbage collection on.
+00:04:54.218 --> 00:04:56.423
+Now go back to that first version.
 
-00:05:53.999 --> 00:06:01.446
-There are four thousand ninety-six resident objects and one thousand twenty-four query keys per rotating batch.
+00:04:56.423 --> 00:05:01.320
+The microbenchmark starts with a prepared batch and returns lightweight handles.
 
-00:06:01.446 --> 00:06:07.762
-The full L1 median drops from point nine seven milliseconds to point five seven.
+00:05:01.320 --> 00:05:04.400
+The integrated path starts with Python keys.
 
-00:06:07.762 --> 00:06:17.907
-StorageManager drops from two point eight seven to two point one three, and its ninety-fifth percentile falls from three point two eight to two point six eight.
+00:05:04.400 --> 00:05:08.356
+Keys must be packed, and releasing the locks can pack them again.
 
-00:06:17.907 --> 00:06:20.473
-This measures the CPU hit path.
+00:05:08.356 --> 00:05:15.096
+Worse, prefetch asks whether the keys hit and receives a result dictionary and eagerly built memory objects.
 
-00:06:20.473 --> 00:06:24.841
-A single direct L1 call still has fixed overhead.
+00:05:15.096 --> 00:05:18.537
+The fast index does only one part of that work.
 
-00:06:24.841 --> 00:06:29.525
-GPU movement and model throughput need their own measurements.
+00:05:18.537 --> 00:05:21.526
+The changes start with what each caller needs.
 
-00:06:29.525 --> 00:06:32.301
-Step four is the policy boundary.
+00:05:21.526 --> 00:05:26.475
+Prefetch gets hit flags from one pass that finds, locks, and tracks the blocks.
 
-00:06:32.301 --> 00:06:41.051
-Native code records events, Python policies read batches and submit commands, and built-in eviction moves toward the core.
+00:05:26.475 --> 00:05:30.147
+Retrieve holds a handle and creates a view on access.
 
-00:06:41.051 --> 00:06:45.644
-Step five moves controller state first, followed by the control loop.
+00:05:30.147 --> 00:05:35.354
+Identical identity references in the same order can reuse one bounded batch.
 
-00:06:45.644 --> 00:06:50.328
-Step six handles StorageManager orchestration across tiers.
+00:05:35.354 --> 00:05:39.735
+A separate full hit interface can return ordered results directly.
 
-00:06:50.328 --> 00:06:55.907
-Step seven decodes network input directly into a native key list.
+00:05:39.735 --> 00:05:44.619
+The MP unsafe_read path we just traced still goes through a result dictionary.
 
-00:06:55.907 --> 00:07:00.946
-Until then, Python keys and conversion can still appear on the hot path.
+00:05:44.619 --> 00:05:46.745
+Which change saves the most?
 
-00:07:00.946 --> 00:07:04.051
-These are planned steps, with their own validation.
+00:05:46.745 --> 00:05:50.856
+Replay the same one thousand twenty-four keys, all hits.
 
-00:07:04.051 --> 00:07:07.183
-Rust is likely to become more common in AI.
+00:05:50.856 --> 00:05:54.967
+The original Python median is two point nine six milliseconds.
 
-00:07:07.183 --> 00:07:14.591
-Tokenizers, data processing, inference runtimes, and busy services all have jobs that suit it.
+00:05:54.967 --> 00:05:58.330
+Native keys alone bring it to two point six seven.
 
-00:07:14.591 --> 00:07:23.657
-Hugging Face Tokenizers already combines a Rust core with Python bindings, and Candle explores machine learning in Rust.
+00:05:58.330 --> 00:06:04.194
+Keep the original Python keys and add just the batched probe, and it drops to two point one two.
 
-00:07:23.657 --> 00:07:27.867
-Python still has a strong research and training ecosystem.
+00:06:04.194 --> 00:06:08.949
+That one change closes about fifty-seven percent of the original gap.
 
-00:07:27.867 --> 00:07:32.723
-Device software has years invested in C++ and CUDA.
+00:06:08.949 --> 00:06:15.792
+Rust still takes one point six four milliseconds when it rebuilds the batch, and one point four nine with reuse.
 
-00:07:32.723 --> 00:07:36.499
-The likely future has several languages working together.
+00:06:15.792 --> 00:06:19.954
+Combining the prefetch work was the largest isolated gain.
 
-00:07:36.499 --> 00:07:42.407
-The engineering question is where the work belongs, and what each trip across the boundary costs.
+00:06:19.954 --> 00:06:22.544
+Now give Python a matched baseline.
+
+00:06:22.544 --> 00:06:27.299
+In the first test, both sides batch the probe and return results in order.
+
+00:06:27.299 --> 00:06:30.714
+Python and Rust are in the same latency range.
+
+00:06:30.714 --> 00:06:33.962
+The second test replays MP unsafe_read.
+
+00:06:33.962 --> 00:06:38.305
+Lookup and retrieve build separate key objects with equal values.
+
+00:06:38.305 --> 00:06:42.003
+Batched Python takes two point seven seven milliseconds.
+
+00:06:42.003 --> 00:06:47.364
+Rust takes two point one four, about twenty-three percent lower at the median.
+
+00:06:47.364 --> 00:06:51.397
+Without reuse, the median falls slightly and the tail goes up.
+
+00:06:51.397 --> 00:06:54.426
+Reuse shows no consistent benefit here.
+
+00:06:54.426 --> 00:06:58.227
+The remaining difference belongs to the two implementations.
+
+00:06:58.698 --> 00:07:01.779
+There is another benefit to measure separately.
+
+00:07:01.779 --> 00:07:06.728
+Python’s resident index has many objects that the collector can traverse.
+
+00:07:06.728 --> 00:07:10.504
+A full collection inspects them even while they are alive.
+
+00:07:10.504 --> 00:07:15.439
+Rust moves those records into a native index and out of the collector’s walk.
+
+00:07:15.439 --> 00:07:23.725
+In a separate one million entry test, the median forced full collection fell from about five hundred seventy-six milliseconds to twenty-six.
+
+00:07:23.725 --> 00:07:27.269
+Python objects still exist on the request path.
+
+00:07:27.269 --> 00:07:30.104
+Request tails need their own measurements.
+
+00:07:30.104 --> 00:07:33.751
+The first three steps connect Rust to the existing L1.
+
+00:07:33.751 --> 00:07:38.390
+Step four batches the events and commands across the policy boundary.
+
+00:07:38.390 --> 00:07:41.986
+Step five moves storage controller state and loops.
+
+00:07:41.986 --> 00:07:46.237
+Step six moves StorageManager coordination across tiers.
+
+00:07:46.237 --> 00:07:50.839
+Step seven brings the native key list closer to the network entry point.
+
+00:07:50.839 --> 00:07:55.014
+Measure each complete path to see what that step actually saves.
+
+00:07:55.014 --> 00:08:00.362
+Expect more Rust in tokenizers, runtimes, and busy services.
+
+00:08:00.362 --> 00:08:05.169
+Python has a strong ecosystem for research, training, and extensions.
+
+00:08:05.169 --> 00:08:09.460
+Device software already has mature C++ and CUDA.
+
+00:08:09.460 --> 00:08:13.145
+The lesson from this request is to follow the work first.
+
+00:08:13.145 --> 00:08:21.071
+Batch the repeated operations, build objects when needed, and then measure against a baseline with the same batch-oriented design.

@@ -1,43 +1,58 @@
 WEBVTT
 
-00:00:00.000 --> 00:00:24.053
-The cache moved to Rust. Why did it slow down?
+00:00:00.000 --> 00:00:16.469
+One cache hit, two trips
 
-00:00:24.053 --> 00:00:51.171
+00:00:16.469 --> 00:00:41.521
 Reuse the work the GPU already did
 
-00:00:51.171 --> 00:01:27.697
+00:00:41.521 --> 00:01:11.701
 Three languages, three jobs
 
-00:01:27.697 --> 00:02:03.237
+00:01:11.701 --> 00:01:34.602
 Step 1 · Make the Rust code installable
 
-00:02:03.237 --> 00:02:34.500
+00:01:34.602 --> 00:01:58.817
 Step 2 · A batch shares key context
 
-00:02:34.500 --> 00:03:02.224
+00:01:58.817 --> 00:02:22.232
 Step 3 · Select Rust L1 in the factory
 
-00:03:02.224 --> 00:03:35.961
-Follow one request across the language boundary
+00:02:22.232 --> 00:02:49.397
+1. LOOKUP: From tokens to object keys
 
-00:03:35.961 --> 00:04:03.579
-Locks guard access. Leases guard memory.
+00:02:49.397 --> 00:03:13.450
+2. Prefetch: The line that enters Rust
 
-00:04:03.579 --> 00:04:40.562
-How GC turns a short call into a tail spike
+00:03:13.450 --> 00:03:36.441
+3. Rust probe: Find, lock, and return hit flags
 
-00:04:40.562 --> 00:05:13.933
+00:03:36.441 --> 00:03:59.727
+4. Status: Report the reusable token count
+
+00:03:59.727 --> 00:04:27.318
+5. RETRIEVE: Read the blocks already locked
+
+00:04:27.318 --> 00:04:54.218
+6. Copy, signal completion, release read locks
+
+00:04:54.218 --> 00:05:18.537
 A faster core, a slower first integration
 
-00:05:13.933 --> 00:05:47.959
+00:05:18.537 --> 00:05:44.619
 Take repeated work out of the read path
 
-00:05:47.959 --> 00:06:29.525
-Measure the final path against Python
+00:05:44.619 --> 00:06:19.954
+Ablation: Separate keys, probing, and reuse
 
-00:06:29.525 --> 00:07:04.051
+00:06:19.954 --> 00:06:58.698
+Matched baselines: Two read paths, two results
+
+00:06:58.698 --> 00:07:30.104
+How GC turns a short call into a tail spike
+
+00:07:30.104 --> 00:07:55.014
 Next, move the batched boundary toward the request
 
-00:07:04.051 --> 00:07:43.307
+00:07:55.014 --> 00:08:21.440
 Will Rust become a mainstream AI language?
