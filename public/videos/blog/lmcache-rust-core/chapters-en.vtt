@@ -1,0 +1,43 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:24.053
+The cache moved to Rust. Why did it slow down?
+
+00:00:24.053 --> 00:00:51.171
+Reuse the work the GPU already did
+
+00:00:51.171 --> 00:01:27.697
+Three languages, three jobs
+
+00:01:27.697 --> 00:02:03.237
+Step 1 · Make the Rust code installable
+
+00:02:03.237 --> 00:02:34.500
+Step 2 · A batch shares key context
+
+00:02:34.500 --> 00:03:02.224
+Step 3 · Select Rust L1 in the factory
+
+00:03:02.224 --> 00:03:35.961
+Follow one request across the language boundary
+
+00:03:35.961 --> 00:04:03.579
+Locks guard access. Leases guard memory.
+
+00:04:03.579 --> 00:04:40.562
+How GC turns a short call into a tail spike
+
+00:04:40.562 --> 00:05:13.933
+A faster core, a slower first integration
+
+00:05:13.933 --> 00:05:47.959
+Take repeated work out of the read path
+
+00:05:47.959 --> 00:06:29.525
+Measure the final path against Python
+
+00:06:29.525 --> 00:07:04.051
+Next, move the batched boundary toward the request
+
+00:07:04.051 --> 00:07:43.307
+Will Rust become a mainstream AI language?
